@@ -235,33 +235,48 @@ globalThis.RoxamiBlueprint = globalThis.RoxamiBlueprint || {};
         return Math.abs(right[0].index - left[0].index) / 2;
     }
 
-    function fft1D(re, im, inverse) {
-        const n = re.length;
-        if (n <= 1) return;
-        const evenRe = new Float32Array(n / 2);
-        const evenIm = new Float32Array(n / 2);
-        const oddRe = new Float32Array(n / 2);
-        const oddIm = new Float32Array(n / 2);
-        for (let i = 0; i < n / 2; i++) {
-            evenRe[i] = re[i * 2];
-            evenIm[i] = im[i * 2];
-            oddRe[i] = re[i * 2 + 1];
-            oddIm[i] = im[i * 2 + 1];
+    // Reuse bit permutations and roots across rows, columns and animation frames.
+    // The same radix-2 butterflies and Float32 writes preserve the original grid.
+    const plans = new Map();
+    function fftPlan(n) {
+        if (plans.has(n)) return plans.get(n);
+        const swaps = [], stages = [];
+        for (let i = 1, j = 0; i < n; i++) {
+            let bit = n >> 1;
+            while (j & bit) { j ^= bit; bit >>= 1; }
+            j ^= bit;
+            if (i < j) swaps.push(i, j);
         }
-        fft1D(evenRe, evenIm, inverse);
-        fft1D(oddRe, oddIm, inverse);
-        const sign = inverse ? 1 : -1;
-        for (let k = 0; k < n / 2; k++) {
-            const angle = sign * 2 * Math.PI * k / n;
-            const cos = Math.cos(angle);
-            const sin = Math.sin(angle);
-            const tRe = cos * oddRe[k] - sin * oddIm[k];
-            const tIm = sin * oddRe[k] + cos * oddIm[k];
-            re[k] = evenRe[k] + tRe;
-            im[k] = evenIm[k] + tIm;
-            re[k + n / 2] = evenRe[k] - tRe;
-            im[k + n / 2] = evenIm[k] - tIm;
+        for (let size = 2; size <= n; size *= 2) {
+            const cos = new Float64Array(size / 2);
+            const sin = new Float64Array(size / 2);
+            for (let k = 0; k < size / 2; k++) {
+                const angle = -2 * Math.PI * k / size;
+                cos[k] = Math.cos(angle);
+                sin[k] = Math.sin(angle);
+            }
+            stages.push({ size, cos, sin });
         }
+        const transform = (re, im, offset) => {
+            for (let k = 0; k < swaps.length; k += 2) {
+                const i = offset + swaps[k], j = offset + swaps[k + 1];
+                const r = re[i], t = im[i];
+                re[i] = re[j]; im[i] = im[j]; re[j] = r; im[j] = t;
+            }
+            for (const { size, cos, sin } of stages) {
+                for (let base = offset; base < offset + n; base += size) {
+                    for (let k = 0; k < size / 2; k++) {
+                        const a = base + k, b = a + size / 2;
+                        const tr = cos[k] * re[b] - sin[k] * im[b];
+                        const ti = sin[k] * re[b] + cos[k] * im[b];
+                        re[b] = re[a] - tr; im[b] = im[a] - ti;
+                        re[a] += tr; im[a] += ti;
+                    }
+                }
+            }
+        };
+        plans.set(n, transform);
+        return transform;
     }
 
     function fft2D(grayData, w, h) {
@@ -269,31 +284,19 @@ globalThis.RoxamiBlueprint = globalThis.RoxamiBlueprint || {};
         const paddedH = 1 << Math.ceil(Math.log2(h));
         const re = new Float32Array(paddedW * paddedH);
         const im = new Float32Array(paddedW * paddedH);
-        for (let y = 0; y < h; y++)
-            for (let x = 0; x < w; x++)
-                re[y * paddedW + x] = grayData[y * w + x];
-
-        for (let y = 0; y < paddedH; y++) {
-            const rowRe = new Float32Array(paddedW);
-            const rowIm = new Float32Array(paddedW);
-            for (let x = 0; x < paddedW; x++) {
-                rowRe[x] = re[y * paddedW + x];
-                rowIm[x] = im[y * paddedW + x];
-            }
-            fft1D(rowRe, rowIm, false);
-            for (let x = 0; x < paddedW; x++) {
-                re[y * paddedW + x] = rowRe[x];
-                im[y * paddedW + x] = rowIm[x];
-            }
+        const row = fftPlan(paddedW), col = fftPlan(paddedH);
+        for (let y = 0; y < h; y++) {
+            re.set(grayData.subarray(y * w, (y + 1) * w), y * paddedW);
+            row(re, im, y * paddedW);
         }
+        const colRe = new Float32Array(paddedH);
+        const colIm = new Float32Array(paddedH);
         for (let x = 0; x < paddedW; x++) {
-            const colRe = new Float32Array(paddedH);
-            const colIm = new Float32Array(paddedH);
             for (let y = 0; y < paddedH; y++) {
                 colRe[y] = re[y * paddedW + x];
                 colIm[y] = im[y * paddedW + x];
             }
-            fft1D(colRe, colIm, false);
+            col(colRe, colIm, 0);
             for (let y = 0; y < paddedH; y++) {
                 re[y * paddedW + x] = colRe[y];
                 im[y * paddedW + x] = colIm[y];
@@ -431,12 +434,33 @@ globalThis.RoxamiBlueprint = globalThis.RoxamiBlueprint || {};
         const out = new Uint8ClampedArray(w * h * 4);
         const d = imageData.data;
         const iw = imageData.width;
+        const hist = new Uint32Array(4 * 256);
         for (let y = 0; y < h; y++) {
             const y0 = yCoords[y];
             const y1 = yCoords[y + 1];
             for (let x = 0; x < w; x++) {
                 const x0 = xCoords[x];
                 const x1 = xCoords[x + 1];
+                // A very coarse user grid can put millions of pixels in one cell.
+                if ((y1 - y0) * (x1 - x0) > 64) {
+                    hist.fill(0);
+                    let count = 0;
+                    for (let cy = Math.max(0, y0); cy < Math.min(y1, imageData.height); cy++) {
+                        for (let cx = Math.max(0, x0); cx < Math.min(x1, iw); cx++) {
+                            const si = (cy * iw + cx) * 4;
+                            for (let c = 0; c < 4; c++) hist[c * 256 + d[si + c]]++;
+                            count++;
+                        }
+                    }
+                    for (let c = 0; c < 4; c++) {
+                        let remaining = count >> 1;
+                        for (let v = 0; v < 256; v++) {
+                            remaining -= hist[c * 256 + v];
+                            if (remaining < 0) { out[(y * w + x) * 4 + c] = v; break; }
+                        }
+                    }
+                    continue;
+                }
                 const rVals = [], gVals = [], bVals = [], aVals = [];
                 for (let cy = y0; cy < y1; cy++) {
                     if (cy < 0 || cy >= imageData.height) continue;
@@ -475,21 +499,15 @@ globalThis.RoxamiBlueprint = globalThis.RoxamiBlueprint || {};
             for (let x = 0; x < w; x++) {
                 const x0 = xCoords[x];
                 const x1 = xCoords[x + 1];
-                const pixels = [];
-                for (let cy = y0; cy < y1; cy++) {
-                    if (cy < 0 || cy >= imageData.height) continue;
-                    for (let cx = x0; cx < x1; cx++) {
-                        if (cx < 0 || cx >= iw) continue;
-                        const si = (cy * iw + cx) * 4;
-                        pixels.push([d[si], d[si + 1], d[si + 2], d[si + 3]]);
-                    }
-                }
-                if (pixels.length === 0) continue;
-                let samples = pixels;
-                if (samples.length > maxSamples) {
-                    samples = [];
-                    const step = pixels.length / maxSamples;
-                    for (let i = 0; i < maxSamples; i++) samples.push(pixels[(i * step) | 0]);
+                const left = Math.max(0, x0), top = Math.max(0, y0);
+                const cw = Math.min(x1, iw) - left, ch = Math.min(y1, imageData.height) - top;
+                if (cw <= 0 || ch <= 0) continue;
+                const count = Math.min(cw * ch, maxSamples);
+                const step = cw * ch / count, samples = [];
+                for (let i = 0; i < count; i++) {
+                    const idx = Math.floor(i * step);
+                    const si = ((top + Math.floor(idx / cw)) * iw + left + idx % cw) * 4;
+                    samples.push([d[si], d[si + 1], d[si + 2], d[si + 3]]);
                 }
                 if (samples.length < 2) {
                     const di = (y * w + x) * 4;
@@ -530,42 +548,66 @@ globalThis.RoxamiBlueprint = globalThis.RoxamiBlueprint || {};
     }
 
     function mergeSimilarColors(pixels, w, h, threshold) {
-        const map = {};
-        for (let i = 0; i < pixels.length; i += 4) {
-            const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2], a = pixels[i + 3];
-            if (a === 0) continue;
-            const key = `${r},${g},${b},${a}`;
-            map[key] = (map[key] || 0) + 1;
-        }
-
-        const entries = Object.entries(map).map(([k, c]) => {
-            const v = k.split(',').map(Number);
-            return { r: v[0], g: v[1], b: v[2], a: v[3], count: c };
-        });
-        entries.sort((a, b) => b.count - a.count);
-
-        const dominant = [];
-        const thr2 = threshold * threshold;
-        for (const c of entries) {
-            let merged = false;
-            for (const d of dominant) {
-                const dr = c.r - d.r, dg = c.g - d.g, db = c.b - d.b, da = c.a - d.a;
-                if (dr * dr + dg * dg + db * db + da * da < thr2) { merged = true; break; }
-            }
-            if (!merged) dominant.push(c);
-        }
-
+        const packed = new Uint32Array(pixels.buffer, pixels.byteOffset, w * h);
         const result = new Uint8ClampedArray(pixels.length);
-        for (let i = 0; i < pixels.length; i += 4) {
-            const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2], a = pixels[i + 3];
-            if (a === 0) { result[i + 3] = 0; continue; }
-            let bestDist = Infinity, best = dominant[0];
-            for (const d of dominant) {
-                const dr = r - d.r, dg = g - d.g, db = b - d.b, da = a - d.a;
-                const dist = dr * dr + dg * dg + db * db + da * da;
-                if (dist < bestDist) { bestDist = dist; best = d; }
+        const dst = new Uint32Array(result.buffer);
+        const colors = new Map();
+        let opaque = true;
+        for (let i = 0; i < packed.length; i++) {
+            const j = i * 4, alpha = pixels[j + 3];
+            if (!alpha) continue;
+            if (threshold <= 1) { dst[i] = packed[i]; continue; }
+            if (alpha !== 255) opaque = false;
+            const key = packed[i];
+            const entry = colors.get(key);
+            if (entry) entry.count++;
+            else colors.set(key, {
+                key, r: pixels[j], g: pixels[j + 1], b: pixels[j + 2], a: alpha, count: 1
+            });
+        }
+        if (threshold <= 1) return result;
+        const entries = Array.from(colors.values()).sort((a, b) => b.count - a.count);
+        // Every rejected color has a representative strictly closer than threshold.
+        // Only its own bucket and adjacent buckets can contain a closer candidate.
+        const buckets = new Map(), limit = threshold * threshold;
+        const neighbors = [];
+        for (let a = opaque ? 0 : -1; a <= (opaque ? 0 : 1); a++)
+            for (let b = -1; b <= 1; b++)
+                for (let g = -1; g <= 1; g++)
+                    for (let r = -1; r <= 1; r++)
+                        neighbors.push(r + g * 256 + b * 65536 + a * 16777216);
+
+        function nearest(c, earlyExit) {
+            let best, bestDist = limit;
+            for (const offset of neighbors) {
+                const list = buckets.get(c.bucket + offset);
+                if (!list) continue;
+                for (const d of list) {
+                    const dr = c.r - d.r, dg = c.g - d.g, db = c.b - d.b, da = c.a - d.a;
+                    const dist = dr * dr + dg * dg + db * db + da * da;
+                    if (dist < bestDist || (best && dist === bestDist && d.order < best.order)) {
+                        if (earlyExit) return d;
+                        bestDist = dist;
+                        best = d;
+                    }
+                }
             }
-            result[i] = best.r; result[i + 1] = best.g; result[i + 2] = best.b; result[i + 3] = best.a;
+            return best;
+        }
+        let order = 0;
+        for (const c of entries) {
+            c.bucket = Math.floor(c.r / threshold) + Math.floor(c.g / threshold) * 256
+                + Math.floor(c.b / threshold) * 65536 + Math.floor(c.a / threshold) * 16777216;
+            if (nearest(c, true)) continue;
+            c.order = order++;
+            if (!buckets.has(c.bucket)) buckets.set(c.bucket, []);
+            buckets.get(c.bucket).push(c);
+        }
+        for (const c of entries) {
+            c.target = c.order === undefined ? nearest(c, false).key : c.key;
+        }
+        for (let i = 0; i < packed.length; i++) {
+            if (pixels[i * 4 + 3]) dst[i] = colors.get(packed[i]).target;
         }
         return result;
     }

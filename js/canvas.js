@@ -181,7 +181,7 @@
   }
   F.cancelGesture = () => {
     if (gesture?.kind === 'move') {
-      for (const old of gesture.original) Object.assign(F.node(old.id), old);
+      for (const old of gesture.original) if (F.node(old.id)) Object.assign(F.node(old.id), old);
       moveElements();
     }
     release();
@@ -211,6 +211,7 @@
   }
   function drawCable(e) {
     const g = gesture;
+    if (!g.socket.isConnected) return release();
     $('.socket.target')?.classList.remove('target');
     const target = findPort(e.clientX, e.clientY);
     const valid = target && target.dataset.dir !== g.socket.dataset.dir;

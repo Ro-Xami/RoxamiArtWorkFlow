@@ -141,7 +141,7 @@
     S.graph = graph;
     S.selected = new Set([...S.selected].filter(id => F.node(id)));
     S.edge = null;
-    F.rebuild(replace);
+    F.rebuild(replace || S.fitted, true);
     buttons();
     F.draft();
   };

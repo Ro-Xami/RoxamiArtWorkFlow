@@ -78,6 +78,12 @@
       el.querySelector('.missing,.issue').textContent = '';
       const size = el.querySelector('.size');
       if (size) size.textContent = status(frame) + (stream.count > 1 ? ' · ' + stream.count + ' 帧' : '');
+      if (node.type === 'load-image' && stream.count > 1) {
+        const file = stream.asset.files[S.frame % stream.count];
+        const button = el.querySelector('.file-line');
+        button.title = file.name;
+        button.querySelector('span').textContent = file.name;
+      }
       if (preview) {
         const picture = preview.querySelector('.picture');
         const canvas = picture.querySelector('canvas');
@@ -230,7 +236,7 @@
       if (revision !== generation || !viewer.open) return;
       focus.frame = frame;
       err.textContent = '';
-      viewer.querySelector('.meta').textContent = status(frame);
+      viewer.querySelector('.meta').textContent = stream.count > 1 ? frame.name + ' · ' + status(frame) : status(frame);
       viewTransform();
     } catch (error) {
       if (revision !== generation || !viewer.open) return;

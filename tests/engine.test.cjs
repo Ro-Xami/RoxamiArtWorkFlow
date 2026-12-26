@@ -166,6 +166,30 @@ test('Perfect Pixel center, median and majority retain a simple pixel grid', () 
   }
 });
 
+test('automatic grid, coarse median sampling and alpha-aware denoising', () => {
+  const image = frame(128,128,(x,y) => {
+    const a = x >> 3, b = y >> 3;
+    return [(a*17+b*43)%256, (a*61+b*19)%256, (a*23+b*53)%256,255];
+  });
+  const detected = run('perfect-pixel', { gridMode:'auto' }, image);
+  assert.equal(detected.width,16);
+  assert.equal(detected.height,16);
+  const median = run('perfect-pixel', { gridMode:'manual', gridWManual:1, gridHManual:1, method:'median' }, image);
+  const expected = [0,1,2,3].map(c => {
+    const channel = image.data.filter((v,i) => i%4 === c);
+    return channel.sort()[channel.length >> 1];
+  });
+  assert.deepEqual(pixel(median,0,0),expected);
+  const keys = [[24,3,89,240],[27,3,89,240],[24,3,89,90],[14,200,250,0],[24,3,89,240]];
+  const palette = frame(5,1,x => keys[x]);
+  const reduced = run('perfect-pixel',{
+    gridMode:'manual', gridWManual:5, gridHManual:1, denoise:true, denoiseThreshold:5
+  },palette);
+  assert.deepEqual(pixel(reduced,1,0),keys[0]);
+  assert.deepEqual(pixel(reduced,2,0),keys[2]);
+  assert.deepEqual(pixel(reduced,3,0),[0,0,0,0]);
+});
+
 test('raw PNG keeps RGB values on semi-transparent edges', async () => {
   const image = frame(8,6,(x,y) => [43+x,205-y,247,x*3+y]);
   const blob = await F.encode(image);

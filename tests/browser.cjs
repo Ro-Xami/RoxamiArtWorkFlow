@@ -54,7 +54,7 @@ async function workflow(browser, url, mobile = false) {
     isMobile: mobile, hasTouch: mobile, acceptDownloads: true });
   const page = await context.newPage();
   const errors = [], workers = [];
-  page.setDefaultTimeout(6000);
+  page.setDefaultTimeout(process.env.FLOW_URL ? 30000 : 8000);
   page.on('pageerror', e => { console.error('pageerror', e); errors.push(e.message); });
   page.on('response', res => { if (!res.ok() && ![304, 206].includes(res.status())) errors.push(res.url()); });
   page.on('worker', w => workers.push(w.url()));
@@ -132,6 +132,7 @@ async function workflow(browser, url, mobile = false) {
     await page.locator('#timeline:visible').waitFor();
     await click('next');
     assert.equal(await page.locator('#counter').innerText(), '2 / 3');
+    await source.locator('.file-line').filter({hasText:'帧2.png'}).waitFor();
     await click('prev');
     await page.locator('#fps').fill('99');
     await click('play');
@@ -182,6 +183,12 @@ async function workflow(browser, url, mobile = false) {
     const renamed = await download(page, '.download-node');
     assert.equal(renamed.name,'output_000.png');
     expectMap(renamed.data, big);
+    await page.keyboard.press('Control+z');
+    for (const node of await page.locator('.node').all()) {
+      const box = await node.boundingBox();
+      assert.ok(box.x > 205 && box.y > 52 && box.x+box.width < 1440 && box.y+box.height < 900);
+    }
+    await page.keyboard.press('Control+y');
     await page.locator('#filter').fill('pixel-normal');
     assert.equal(await page.locator('.item').count(),1);
     await page.locator('#filter').press('Escape');
@@ -227,13 +234,82 @@ async function workflow(browser, url, mobile = false) {
     await page.locator('#viewer .light-handle:visible').waitFor();
     await page.keyboard.press('Escape');
     console.log('v1 crop → dragged pixel-normal → PNG and standalone light preview OK');
+    const format = type('export').locator('select');
+    await format.selectOption('image/webp');
+    const webp = await download(page, '.download-node');
+    assert.equal(webp.name,'琥珀_normal.webp');
+    assert.equal(webp.data.toString('ascii',8,12),'WEBP');
+    await format.selectOption('image/jpeg');
+    const jpg = await download(page, '.download-node');
+    assert.equal(jpg.name,'琥珀_normal.jpg');
+    assert.equal(jpg.data.readUInt16BE(0),0xffd8);
+    await type('export').locator('.node-head h2').click();
+    await page.keyboard.press('Control+d');
+    assert.equal(await type('export').count(),2);
+    await page.keyboard.press('Control+z');
+    assert.equal(await type('export').count(),1);
+    console.log('JPEG, WebP, duplicate nodes OK');
+    if (url.startsWith('http')) await checkVideo(page);
   } catch (error) {
-    console.error(url, await body(), JSON.stringify(await graph()));
+    console.error(url, await page.title(), await page.locator('body').innerText().catch(() => ''), errors);
     throw error;
   } finally {
     await context.close();
     assert.deepEqual(errors, []);
   }
+}
+
+// Exercise seeking with a tiny original recording, including WebM files
+// whose duration is only known after the first seek.
+async function checkVideo(page) {
+  const bytes = await page.evaluate(async () => {
+    if (!globalThis.MediaRecorder?.isTypeSupported('video/webm;codecs=vp8')) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 96;
+    const ctx = canvas.getContext('2d');
+    const video = canvas.captureStream(24);
+    const recorder = new MediaRecorder(video,{mimeType:'video/webm;codecs=vp8'});
+    const chunks = [];
+    recorder.ondataavailable = e => chunks.push(e.data);
+    const stopped = new Promise(resolve => { recorder.onstop = resolve; });
+    recorder.start();
+    for (let i=0;i<14;i++) {
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0,0,128,96);
+      ctx.fillStyle = '#3579bb';
+      ctx.fillRect(i*6,10,40,24);
+      await new Promise(resolve => setTimeout(resolve,75));
+    }
+    recorder.stop();
+    await stopped;
+    video.getTracks().forEach(t => t.stop());
+    return [...new Uint8Array(await new Blob(chunks).arrayBuffer())];
+  });
+  if (!bytes) return;
+  const nodes = ['video-frames','pixel-normal','export'].map((type,i) =>
+    ({id:'n'+i,type,x:i*400,y:0,params:i ? {} : {fps:6}}));
+  const connections = [
+    {fromNodeId:'n0',fromPort:'帧序列',toNodeId:'n1',toPort:'图片'},
+    {fromNodeId:'n1',fromPort:'法线',toNodeId:'n2',toPort:'图片'}
+  ];
+  await page.setInputFiles('#graph-file', {
+    name:'video.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify({nodes,connections}))
+  });
+  const [picker] = await Promise.all([page.waitForEvent('filechooser'),
+    page.locator('[data-type=video-frames] .file-line').click()]);
+  await picker.setFiles({name:'test.webm',mimeType:'video/webm',buffer:Buffer.from(bytes)});
+  await page.locator('[data-type=pixel-normal] canvas:visible').waitFor({ timeout:20000 });
+  const archive = await download(page,'.download-node');
+  const zip = await JSZip.loadAsync(archive.data,{checkCRC32:true});
+  const files = Object.values(zip.files);
+  assert.ok(files.length > 1);
+  const first = PNG.sync.read(await files[0].async('nodebuffer'));
+  const last = PNG.sync.read(await files.at(-1).async('nodebuffer'));
+  assert.equal(first.width,128);
+  assert.equal(first.height,96);
+  assert.ok(!first.data.equals(last.data));
+  console.log('WebM → pixel normals → ZIP OK');
 }
 
 (async () => {
