@@ -174,6 +174,25 @@ test('All templates and custom recipes render after portable JSON round trip',as
     }
   }
 });
+test('Embers preview stays visible by default and can dissolve completely',async()=>{
+  const image=img(64,64,new Uint8ClampedArray(64*64*4).fill(255));
+  const images=new Map([['sample',{count:()=>1,read:async()=>image}]]);
+  const g=F.presets.burn();
+  const output=()=>F.plan(g,images).get(g.nodes.at(-1).id);
+  const minimum=async stream=>{
+    let low=Infinity;
+    for(let i=0;i<stream.count;i++){
+      const frame=await stream.read(i);
+      const visible=frame.data.reduce((sum,value,j)=>sum+Number(j%4===3 && value>=128),0);
+      low=Math.min(low,visible);
+    }
+    return low;
+  };
+  assert.ok(await minimum(output())>64*64*.05);
+  g.nodes.find(n=>n.inner).inner.nodes.find(n=>n.type==='slider').params.value=1;
+  assert.equal(await minimum(output()),0);
+});
+
 test('Unsafe or duplicate structures and shortcut conflicts fail validation',()=>{
   assert.throws(()=>F.deserialize({nodes:[{type:'__proto__'}],connections:[]}),/未知/);
   const {g,n}=graph('slider','slider');

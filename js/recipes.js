@@ -50,7 +50,7 @@
   }
 
   recipe('burn','余烬溶解','Flame','Dissolve 烧蚀',({op,image,slider,wave,tint}) => {
-    const amount = op('multiply',{},wave(-.035),slider('消散幅度',.92));
+    const amount = op('multiply',{},wave(.02),slider('消散幅度',.64));
     return op('dissolve',{edge:.095,soft:.023,intensity:2.4}, image(),op('noise',{seed:45,scale:5}),amount,tint('#ff5b13','火焰色'));
   });
 

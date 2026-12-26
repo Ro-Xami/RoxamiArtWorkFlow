@@ -4,7 +4,7 @@
   const timeline = $('#timeline'), viewer = $('#viewer');
   $('#workspace').append(timeline);
   let generation = 0, requested = false, forceNext = false, drawing = false;
-  let focus = null, timer;
+  let focus = null, timer, nextTick = 0;
   const sourceFor = id => S.streams.get(id);
   const request = stream => stream.read(S.frame % stream.count);
   const title = n => F.definition(n).title;
@@ -164,10 +164,16 @@
       drawing = false;
       if (requested) requestAnimationFrame(render);
       else if (S.playing) {
-        const delay = Math.max(0, 1000 / S.graph.fps - (performance.now() - S.start));
+        // Keep Time in sync with wall time even when a heavy frame takes more
+        // than one tick. Explicit seeks and exports still visit exact indices.
+        const delay = Math.max(0, nextTick - performance.now());
         clearTimeout(timer);
         timer = setTimeout(() => {
-          if (S.playing) F.frame(S.frame + 1);
+          if (!S.playing) return;
+          const step = 1000 / S.graph.fps;
+          const ticks = 1 + Math.max(0,Math.floor((performance.now()-nextTick)/step));
+          nextTick += ticks * step;
+          F.frame(S.frame + ticks);
         }, delay);
       }
     }
@@ -209,7 +215,6 @@
   };
   F.frame = index => {
     S.frame = (S.count + index) % S.count;
-    S.start = performance.now();
     updateTimeline();
     schedule(true);
   };
@@ -222,6 +227,7 @@
     if (S.playing) return F.pause();
     if (S.count <= 1) return;
     S.playing = true;
+    nextTick = performance.now() + 1000 / S.graph.fps;
     F.setIcon($('[data-do=play]'), 'Pause', '暂停');
     F.frame(S.frame + 1);
   };
@@ -229,6 +235,7 @@
   $('#fps').onchange = e => {
     S.graph.fps = F.clamp(Math.round(+e.target.value) || 12, 1, 60);
     e.target.value = S.graph.fps;
+    if (S.playing) nextTick = performance.now() + 1000 / S.graph.fps;
     F.refresh(true);
     F.record();
   };
