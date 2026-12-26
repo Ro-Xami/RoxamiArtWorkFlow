@@ -94,7 +94,10 @@
     if (p.kind === 'text') return String(v).slice(0, 80);
     if (p.kind === 'color') return /^#[0-9a-f]{6}$/i.test(v) ? String(v) : p.value;
     if (!Number.isFinite(+v)) return p.value;
-    return F.clamp(p.kind === 'hidden' ? +v : Math.round(+v), p.min, p.max);
+    const step = p.step || 1;
+    const origin = p.origin || 0;
+    const rounded = p.kind === 'hidden' ? +v : Number((origin + Math.round((+v-origin) / step) * step).toFixed(6));
+    return F.clamp(rounded, p.min, p.max);
   };
 
   F.cleanParams = (type, raw = {}) => {
@@ -107,16 +110,30 @@
 
   let serial = 0;
   F.nextId = () => 'n' + (++serial);
-  F.createNode = (type, x, y, params) => ({
-    id: F.nextId(), type, x, y, enabled: true, params: F.cleanParams(type, params)
-  });
+  F.newKey = () => 'p' + crypto.randomUUID().replaceAll('-', '');
+  F.definition = node => typeof node === 'string' ? F.types[node]
+    : node.inner ? F.effectDefinition(node.inner) : F.types[node.type];
+  F.walk = function* (graph) {
+    for (const n of graph.nodes) {
+      yield n;
+      if (n.inner) yield* F.walk(n.inner);
+    }
+  };
+  F.createNode = (type, x, y, params) => {
+    const def = F.types[type];
+    if (def.recipe) return F.effectNode(def.recipe(), x, y);
+    const node = { id: F.nextId(), type, x, y, enabled: true, params: F.cleanParams(type, params) };
+    if (def.parameter) node.key = F.newKey();
+    return F.normalizeParameter ? F.normalizeParameter(node) : node;
+  };
 
   // Only a single source per input. Reject a cycle before replacing a good edge.
   F.connect = (graph, fromId, toId, port) => {
     const from = graph.nodes.find(n => n.id === fromId);
     const to = graph.nodes.find(n => n.id === toId);
-    const fromPort = from && F.types[from.type].output;
-    if (!fromPort || !to || !F.types[to.type].inputs.includes(port)) throw Error('无效的节点端口');
+    const fromPort = from && F.definition(from).output;
+    if (!fromPort || !to || !F.definition(to).inputs.includes(port)) throw Error('无效的节点端口');
+    if (F.compatible && !F.compatible(from, to, port)) throw Error('端口类型不匹配 · ' + port);
     const seen = new Set([toId]);
     for (const id of seen) {
       if (id === fromId) throw Error('节点之间不能形成环路');
@@ -129,15 +146,15 @@
     return true;
   };
 
-  F.empty = () => ({ name: '未命名工作流', nodes: [], connections: [], fps: 12 });
+  F.empty = () => ({ name: '未命名工作流', nodes: [], groups: [], connections: [], fps: 12, duration: 2, fxWidth: 256, fxHeight: 256 });
   F.example = () => {
     const graph = F.empty();
     graph.name = '像素法线工作流';
-    const image = F.createNode('load-image', 0, 124);
+    const image = F.createNode('load-image', 0, 171);
     image.asset = 'sample';
-    const normal = F.createNode('pixel-normal', 364, 0);
-    const output = F.createNode('export', 780, 35);
-    const light = F.createNode('lighting', 780, 244);
+    const normal = F.createNode('pixel-normal', 364, 48);
+    const output = F.createNode('export', 780, 0);
+    const light = F.createNode('lighting', 780, 382);
     graph.nodes.push(image, normal, output, light);
     F.connect(graph, image.id, normal.id, '图片');
     F.connect(graph, normal.id, output.id, '图片');
@@ -146,35 +163,54 @@
     return graph;
   };
 
-  // The file stores graph structure, never local file paths or image bytes.
-  F.serialize = graph => JSON.stringify({
-    version: 2, name: graph.name, fps: graph.fps,
-    nodes: graph.nodes.map(({ id, type, x, y, params, enabled, asset }) => ({
-      id, type, x: Math.round(x), y: Math.round(y), params, enabled,
+  // A blueprint has no local paths. Portable packages can bundle media separately.
+  F.blueprint = graph => ({
+    version: 4, name: graph.name, fps: graph.fps, duration: graph.duration,
+    fxWidth: graph.fxWidth, fxHeight: graph.fxHeight,
+    groups: graph.groups || [],
+    nodes: graph.nodes.map(({ id, type, x, y, params, enabled, asset, inner, key }) => ({
+      id, type, x: Math.round(x), y: Math.round(y), params, enabled, key, inner: inner && F.blueprint(inner),
       sample: asset === 'sample' || undefined
     })),
     connections: graph.connections
-  }, null, 2);
+  });
+  F.serialize = graph => JSON.stringify(F.blueprint(graph), null, 2);
 
-  F.deserialize = (data, fallbackName = '未命名工作流') => {
+  F.deserialize = (data, fallbackName = '未命名工作流', depth = 0, budget = { nodes: 2400 }) => {
     if (!Array.isArray(data?.nodes) || !Array.isArray(data?.connections)
-        || data.nodes.length > 300 || data.connections.length > 600) throw Error('无效的工作流文件');
+        || data.nodes.length > 300 || data.connections.length > 1800) throw Error('无效的工作流文件');
+    if (depth > 8 || (budget.nodes -= data.nodes.length) < 0) throw Error('子图层数或节点数量超限');
     const graph = F.empty();
     graph.name = (typeof data.name === 'string' && data.name.trim() || fallbackName).slice(0, 64);
     graph.fps = F.clamp(Math.round(+data.fps) || 12, 1, 60);
-    const ids = new Map();
+    graph.duration = F.clamp(Math.round(+data.duration * 100) / 100 || 2, .01, 300);
+    for (const key of ['fxWidth', 'fxHeight']) graph[key] = F.clamp(Math.round(+data[key]) || 256, 1, 4096);
+    const ids = new Map(), keys = new Set();
     for (const raw of data.nodes) {
-      if (!raw || typeof raw.type !== 'string' || !Object.hasOwn(F.types, raw.type)) throw Error('工作流包含未知节点');
+      if (!raw || typeof raw.type !== 'string' || !Object.hasOwn(F.types, raw.type) || F.types[raw.type].recipe) throw Error('工作流包含未知节点');
       if (typeof raw.id !== 'string' || !raw.id || ids.has(raw.id)) throw Error('无效的节点编号');
       const node = F.createNode(raw.type, F.clamp(+raw.x || 0, -1e5, 1e5),
         F.clamp(+raw.y || 0, -1e5, 1e5), raw.params);
       node.enabled = raw.enabled !== false;
-      if (raw.sample === true && raw.type === 'load-image') node.asset = 'sample';
+      if (node.key && typeof raw.key === 'string' && /^p[0-9a-z_-]{1,64}$/i.test(raw.key)) node.key = raw.key;
+      if (node.key && keys.has(node.key)) throw Error('重复的参数编号');
+      if (node.key) keys.add(node.key);
+      if (node.type === 'effect') node.inner = F.deserialize(raw.inner, '自定义特效', depth + 1, budget);
+      if (raw.sample === true && ['load-image','texture-param'].includes(raw.type)) node.asset = 'sample';
       ids.set(raw.id, node.id);
       graph.nodes.push(node);
     }
     for (const edge of data.connections) {
       F.connect(graph, ids.get(edge.fromNodeId), ids.get(edge.toNodeId), edge.toPort);
+    }
+    const grouped = new Set();
+    if (Array.isArray(data.groups)) for (const group of data.groups.slice(0,300)) {
+      if (!Array.isArray(group?.members)) continue;
+      const members = [...new Set(group.members.slice(0,300).map(id => ids.get(id)).filter(id => id && !grouped.has(id)))];
+      if (!members.length) continue;
+      members.forEach(id => grouped.add(id));
+      graph.groups.push({ id: F.nextId(), name: String(group.name || '分组').slice(0,64),
+        color: /^#[0-9a-f]{6}$/i.test(group.color) ? group.color : '#ac8bff', members });
     }
     return graph;
   };

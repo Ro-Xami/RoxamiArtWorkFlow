@@ -1,0 +1,336 @@
+'use strict';
+// End-to-end tests use a real directory handle from a disposable browser profile.
+// Only the OS directory picker is substituted. All file and storage I/O is native.
+const { chromium } = require('playwright');
+const { server, sample, download } = require('./browser.cjs');
+const { PNG } = require('pngjs');
+const JSZip = require('jszip');
+const assert = require('node:assert/strict');
+const { pathToFileURL } = require('node:url');
+const path = require('node:path');
+
+async function run(browser,url) {
+  const ctx=await browser.newContext({viewport:{width:1536,height:920},acceptDownloads:true,reducedMotion:'reduce'});
+  const page=await ctx.newPage();
+  const online=url.startsWith('http'), errors=[], workers=[];
+  page.setDefaultTimeout(process.env.FLOW_URL ? 30000 : 7500);
+  page.on('pageerror',e=>{errors.push(e.message); console.error(e);});
+  page.on('response',r=>{if (!r.ok()&&r.status()!==304) errors.push(r.url());});
+  page.on('worker',w=>workers.push(w.url()));
+  const $=selector=>page.locator(selector).first();
+  const node=type=>'.node[data-type="'+type+'"]';
+  const click=css=>$(css).click();
+  const key=k=>page.keyboard.press(k);
+  const cmd=id=>click('[data-do="'+id+'"]');
+  const panel=tab=>click('#rail [data-panel="'+tab+'"]');
+  const getGraph=()=>page.evaluate(()=>Flow.state.graph);
+  const load=async name=>{
+    await page.goto(url+(name?'?preset='+name:''));
+    await $(node('export')+' canvas:visible').waitFor();
+    await page.evaluate(()=>Flow.shelfReady);
+  };
+  const shot=async (type='export')=>$(node(type)+' canvas').evaluate(c=>c.toDataURL());
+  const changed=async data=>page.waitForFunction(before=>document.querySelector('.node[data-type=export] canvas').toDataURL()!==before,data);
+  const number=async (selector,value)=>{
+    await $(selector).fill(String(value));
+    await $(selector).press('Enter');
+    await $(selector).blur();
+  };
+  const move=async (a,b)=>{
+    await page.mouse.move(...a); await page.mouse.down(); await page.mouse.move(...b,{steps:8}); await page.mouse.up();
+  };
+  const effect=node('effect'), output=node('export');
+  try {
+    await load('hologram');
+    assert.equal(await page.locator('#groups .item').count(),65);
+    assert.equal(await page.locator('#wires g').count(),2);
+    assert.equal(await shot('effect'),await shot());
+    const original=await shot();
+    await cmd('next'); await changed(original);
+    assert.equal(await shot('effect'),await shot());
+    const single=await download(page,'[data-do=save-frame]');
+    const png=PNG.sync.read(single.data);
+    assert.equal(png.width,128);
+    assert.match(single.name,/_0002\.png$/);
+    const beforeSwitch=await shot();
+    await click(effect+' .switch');
+    await changed(beforeSwitch);
+    await number('#fps',8); await number('#duration',1.5);
+    assert.equal(await $('#counter').innerText(),'2 / 12');
+    const archive=await download(page,output+' .download-node');
+    const zip=await JSZip.loadAsync(archive.data,{checkCRC32:true});
+    const frames=Object.values(zip.files);
+    assert.equal(frames.length,12);
+    assert.notDeepEqual(await frames[0].async('nodebuffer'),await frames[4].async('nodebuffer'));
+    await cmd('play'); await page.waitForFunction(()=>Flow.state.frame>2);
+    await cmd('run');
+    await $('#viewer[open] canvas:visible').waitFor();
+    assert.ok(await page.evaluate(()=>Flow.state.playing));
+    await cmd('play');
+    assert.ok((await download(page,'#viewer [data-do=save-frame]')).data.length>1000);
+    await key('Escape');
+    await $('#viewer').waitFor({state:'hidden'});
+    console.log('live preview, Time, playback, frame and ZIP export OK');
+
+    await cmd('monitor');
+    await $('.monitor-image canvas:visible').waitFor();
+    assert.equal(await $('.monitor-image canvas').evaluate(c=>c.toDataURL()),await shot());
+    const slider='#shelf [data-kind=slider] input[type=number]';
+    await number(slider,.37);
+    assert.equal(await $(effect+' [data-kind=slider] input[type=number]').inputValue(),'0.37');
+    await $(effect+' .node-head h2').dblclick();
+    await $('#breadcrumbs:visible').waitFor();
+    assert.equal(await page.locator('.node').count(),14);
+    await $('#monitor-select').selectOption({label:'子图输出'});
+    await $('.monitor-image canvas:visible').waitFor();
+    assert.equal(await $('.monitor-image canvas').evaluate(c=>c.toDataURL()),await shot());
+    assert.equal(await page.locator('.external').count(),1);
+    assert.equal(await $(node('slider')+' [data-key=value] input[type=number]').inputValue(),'0.37');
+    await number(node('slider')+' [data-key=value] input[type=number]',2.1);
+    const label=$(node('slider')+' [data-param=label]');
+    await label.fill('亮度 <b>关键</b>'); await label.press('Enter');
+    await cmd('back-effect');
+    assert.ok((await $(effect+' .effect-inputs').textContent()).includes('<b>关键</b>'));
+    assert.equal(await page.locator(effect+' b').count(),0);
+    assert.equal(await $(effect+' [data-kind=slider] input[type=number]').inputValue(),'2.1');
+    await key('Control+z');
+    assert.ok((await $(effect+' .effect-inputs').textContent()).includes('光强'));
+    await key('Control+y');
+    await panel('params');
+    await $(effect+' .preview').dblclick();
+    await $('#breadcrumbs:visible').waitFor();
+    const fx=await download(page,'#breadcrumbs [data-do=save-effect]');
+    const data=JSON.parse(fx.data);
+    assert.equal(data.kind,'roxami.effect');
+    assert.equal(data.nodes.length,14);
+    await key('Escape');
+    await $('#breadcrumbs').waitFor({state:'hidden'});
+    await panel('effects');
+    await $('#shelf [data-entry]').waitFor();
+    await click('#shelf [data-entry] .entry-name');
+    await page.waitForFunction(()=>Flow.state.graph.nodes.length===4);
+    assert.equal(await page.locator(effect).count(),2);
+    await key('Control+z');
+    await click('[data-task=options]');
+    const examples=await download(page,'#menu button:has-text("下载示例库 ZIP")');
+    const examplesZip=await JSZip.loadAsync(examples.data,{checkCRC32:true});
+    assert.equal(Object.keys(examplesZip.files).length,19);
+    assert.equal(Object.keys(examplesZip.files).filter(n=>n.startsWith('Materials/')).length,12);
+    assert.equal(await page.evaluate(async bytes=>(await Flow.libraryFiles(new Blob([new Uint8Array(bytes)]))).length,Array.from(examples.data)),19);
+    await click('[data-task=options]');
+    const backup=await download(page,'#menu button:has-text("备份资源库 ZIP")');
+    const backupZip=await JSZip.loadAsync(backup.data,{checkCRC32:true});
+    assert.ok(backupZip.files['Materials/全息投影.fx.json']);
+    assert.ok(backupZip.files['shortcuts.json']);
+    await panel('effects');
+    console.log('parameter panel, double click, subgraph history, stored effect OK');
+    const a=await $(node('load-image')).boundingBox(), b=await $(effect).boundingBox();
+    await move([a.x-12,Math.min(a.y,b.y)-10],[b.x+b.width+10,Math.max(a.y+a.height,b.y+b.height)+10]);
+    assert.equal(await page.locator('.node.selected').count(),2);
+    await key('c');
+    const bar=await $('.group-title').boundingBox();
+    const x=bar.x+bar.width*.55,y=bar.y+bar.height/2;
+    const grouped=await getGraph();
+    assert.equal(grouped.groups[0].members.length,2);
+    await move([x,y],[x+27,y+14]);
+    const moved=await getGraph();
+    assert.equal(moved.nodes[0].x-grouped.nodes[0].x,moved.nodes[1].x-grouped.nodes[1].x);
+    assert.notEqual(moved.nodes[0].x,grouped.nodes[0].x);
+    await $('.group-title strong').dblclick();
+    await $('.group-form [name=title]').fill('Group · 狐狸');
+    await click('[data-swatch="#51c6c2"]');
+    await click('.group-form [type=submit]');
+    assert.equal((await getGraph()).groups[0].color,'#51c6c2');
+    const project=await download(page,'[data-do=save]');
+    assert.equal(JSON.parse(project.data).groups[0].name,'Group · 狐狸');
+    await key('Control+Shift+g');
+    assert.equal((await getGraph()).groups.length,0);
+    await key('Control+z');
+    assert.equal((await getGraph()).groups.length,1);
+    await key('Control+a');
+    await key('Alt+g');
+    await $('#dialog input').fill('合并特效');
+    await click('#dialog button[type=submit]');
+    assert.equal((await getGraph()).nodes.length,2);
+    assert.equal((await getGraph()).nodes[1].inner.groups.length,1);
+    await $(output+' canvas:visible').waitFor();
+    const [fc]=await Promise.all([page.waitForEvent('filechooser'),click(effect+' [data-do=pick-texture]')]);
+    const tex=sample('embedded.png',83,46,7);
+    await fc.setFiles(tex);
+    await page.waitForFunction(()=>document.querySelector('[data-type=export] canvas').width===83);
+    const packed=await download(page,'[data-do=save]');
+    assert.equal(JSON.parse(packed.data).media[0].files[0].name,tex.name);
+    await page.reload();
+    await $(output+' canvas:visible').waitFor();
+    assert.equal(await $(output+' canvas').getAttribute('width'),'83');
+    await page.setInputFiles('#graph-file',{name:project.name,mimeType:'application/json',buffer:project.data});
+    await page.waitForFunction(()=>Flow.state.graph.nodes.length===3);
+    assert.equal((await getGraph()).groups[0].name,'Group · 狐狸');
+    await page.setInputFiles('#graph-file',{name:packed.name,mimeType:'application/json',buffer:packed.data});
+    await $(output+' canvas[width="83"]').waitFor();
+    await page.setInputFiles('#graph-file',{name:fx.name,mimeType:'application/json',buffer:fx.data});
+    await page.waitForFunction(()=>Flow.state.graph.nodes.length===3);
+    assert.equal(await page.locator(effect).count(),2);
+    await panel('effects');
+    const broken=Buffer.from(backup.data);
+    broken[90]^=1;
+    await page.setInputFiles('#import-files',{name:'corrupt.zip',mimeType:'application/zip',buffer:broken});
+    await page.locator('.notice.error').filter({hasText:'损坏'}).waitFor();
+    assert.equal(await page.evaluate(()=>Flow.workspace.entries.has('effect:全息投影 (2)')),false);
+    await page.setInputFiles('#import-files',{name:backup.name,mimeType:'application/zip',buffer:backup.data});
+    await page.waitForFunction(()=>Flow.workspace.entries.has('effect:全息投影 (2)'));
+    await panel('effects');
+    await key('Tab');
+    await $('#menu input').fill('全息投影 (2)');
+    assert.equal(await page.locator('#menu [data-entry]').count(),1);
+    await key('Enter');
+    await page.waitForFunction(()=>Flow.state.graph.nodes.some(n=>n.inner?.name==='全息投影 (2)'));
+    await key('Control+z');
+    console.log('duplicate import and personal effect search OK');
+
+    console.log('marquee, grouping, moving, collapsing, nested images and JSON round trip OK');
+
+    await load('portal');
+    await cmd('resolution');
+    await click('.size-form [data-size="512"]');
+    await click('.size-form [type=submit]');
+    await $(output+' canvas[width="512"]:visible').waitFor();
+    if (online) assert.ok(workers.find(name=>name.includes('worker.js')));
+    const preview=await shot();
+    await cmd('next'); await changed(preview);
+    await cmd('resolution');
+    await click('.size-form [data-size="128"]'); await click('.size-form [type=submit]');
+    await $(output+' canvas[width="128"]:visible').waitFor();
+    await click('#presets');
+    assert.equal(await page.locator('[data-preset]').count(),18);
+    await click('[data-preset="flow"]');
+    await $(node('texture-sample')+' canvas:visible').waitFor();
+    assert.equal(await $('#counter').innerText(),'1 / 48');
+    assert.equal(await $(node('time')+' .readout').innerText(),'0 s');
+    await cmd('next');
+    await page.waitForFunction(()=>document.querySelector('[data-type=time] .readout').textContent==='0.042 s');
+    await number(node('panner')+' [data-param=speedU]',-.7);
+    assert.equal((await getGraph()).nodes.find(n=>n.type==='panner').params.speedU,-.7);
+    console.log('material resolution, rendering, templates and editable time/panner OK');
+    if (online) {
+      await page.evaluate(async()=>{
+        const root=await navigator.storage.getDirectory();
+        const dir=await root.getDirectoryHandle('FlowTest',{create:true});
+        const write=async(name,text)=>{
+          const file=await dir.getFileHandle(name,{create:true});
+          const writable=await file.createWritable();
+          await writable.write(text); await writable.close();
+        };
+        await write('shortcuts.json',JSON.stringify(Flow.shortcutFile({...Flow.bindings,fit:'K'})));
+        await write('bad.fx.json','{');
+        await write('示例.fx.json',JSON.stringify({...Flow.blueprint(Flow.types.arcs.recipe()),kind:'roxami.effect'}));
+        window.showDirectoryPicker=async()=>dir;
+      });
+      await panel('library');
+      await click('[data-task=folder]');
+      await page.waitForFunction(()=>Flow.workspace.connected);
+      assert.equal(await page.evaluate(()=>Flow.bindings.fit),'K');
+      await $('#shelf [data-entry]').waitFor();
+      assert.equal(await page.locator('#shelf [data-entry]').count(),1);
+      await key('Control+s');
+      await page.waitForFunction(()=>Flow.workspace.entries.size===2);
+      await panel('keys');
+      await click('[data-keybind=layout]'); await key('j');
+      await page.waitForFunction(()=>Flow.bindings.layout==='J');
+      await panel('library');
+      await click('[data-task=refresh]');
+      await page.waitForFunction(()=>Flow.workspace.entries.size===2 && Flow.bindings.layout==='J');
+      await click('#shelf .entry[data-role=effect] .entry-name');
+      await page.waitForFunction(()=>Flow.state.graph.nodes.length===7);
+      await $(effect+' .node-head h2').dblclick();
+      await $('#breadcrumbs:visible').waitFor();
+      await click('#project');
+      await page.getByRole('menuitem',{name:'重命名'}).click();
+      await $('#dialog input').fill('青色闪电');
+      await click('#dialog button[type=submit]');
+      await cmd('save-effect');
+      await page.waitForFunction(()=>Flow.workspace.entries.get('effect:青色闪电')?.handle?.name==='青色闪电.fx.json');
+      await cmd('back-effect');
+      const saved=await page.evaluate(async()=>{
+        async function read(folder,file) {
+          let dir=Flow.workspace.dir;
+          if (folder) dir=await dir.getDirectoryHandle(folder);
+          const handle=await dir.getFileHandle(file);
+          return JSON.parse(await (await handle.getFile()).text());
+        }
+        return [(await read('Workflows','UV 流动贴图.flow.json')).nodes.length,
+          (await read('Materials','青色闪电.fx.json')).kind,(await read(null,'shortcuts.json')).shortcuts.layout];
+      });
+      assert.deepEqual(saved,[6,'roxami.effect','J']);
+      await page.reload();
+      await page.waitForFunction(()=>Flow.workspace.connected && Flow.workspace.entries.size===3);
+      assert.equal(await page.evaluate(()=>Flow.bindings.layout),'J');
+      await panel('library');
+      await click('.entry[data-role=workflow] .entry-name');
+      await page.waitForFunction(()=>Flow.state.graph.nodes.length===6);
+      assert.equal((await getGraph()).name,'UV 流动贴图');
+      await click('[data-task=options]');
+      await page.getByRole('menuitem',{name:'断开文件夹'}).click();
+      await page.waitForFunction(()=>!Flow.workspace.dir && Flow.bindings.layout==='L');
+      console.log('native filesystem read, write, settings, reconnect, restore and disconnect OK');
+    }
+    await load('');
+    assert.equal((await getGraph()).name,'像素法线工作流');
+    assert.deepEqual(errors,[]);
+  } catch(e) {
+    console.error('state',await page.evaluate(()=>({title:document.title, notice:document.querySelector('#notifications')?.innerText,
+      count:window.Flow?.state?.graph.nodes.length, active:document.activeElement?.outerHTML?.slice(0,160),errors:[...document.querySelectorAll('.missing.error')].map(e=>e.innerText)})).catch(()=>null));
+    throw e;
+  } finally { await ctx.close(); }
+}
+
+async function mobile(browser, url) {
+  const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,reducedMotion:'reduce'});
+  const page=await context.newPage();
+  page.setDefaultTimeout(process.env.FLOW_URL?30000:8000);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  try {
+    await page.goto(url+'?preset=portal');
+    const effect=page.locator('[data-type=effect]');
+    await effect.locator('canvas:visible').waitFor();
+    const getRect=el=>el.boundingBox();
+    const timeline=page.locator('#timeline'), tools=page.locator('.tools');
+    const bar=await getRect(timeline);
+    assert.ok(bar.x>0 && bar.x+bar.width<=390);
+    assert.ok(bar.y+bar.height<=(await getRect(tools)).y);
+    await page.locator('#shelf-open').tap();
+    await page.locator('.shelf-nav [data-panel=params]').tap();
+    assert.equal(await page.locator('#shelf .prop').count(),2);
+    await page.locator('.shelf-head [data-panel]').tap();
+    await effect.locator('[data-do=enter-effect]').tap();
+    await page.locator('#breadcrumbs:visible').waitFor();
+    assert.equal(await page.locator('.node').count(),14);
+    await page.locator('[data-do=back-effect]').tap();
+    await effect.locator('canvas:visible').waitFor();
+    await page.locator('#presets').tap();
+    await page.locator('[data-family-filter=fx]').tap();
+    assert.equal(await page.locator('.template:not([hidden])').count(),12);
+    await page.locator('.template:has([data-preset=glint]) .inspect').tap();
+    await page.locator('#breadcrumbs:visible').waitFor();
+    await page.locator('[data-do=back-effect]').tap();
+    await page.locator('[data-do=run]').tap();
+    await page.locator('#viewer canvas:visible').waitFor();
+    const t=await getRect(timeline);
+    assert.ok(t.x>=0 && t.x+t.width<=390);
+    await page.locator('#viewer [data-do=close]').tap();
+    assert.deepEqual(errors,[]);
+    console.log('touch: timeline, drawer, gallery, subgraph and viewer OK');
+  } finally {await context.close();}
+}
+
+(async()=>{
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const b=await chromium.launch({channel:process.env.BROWSER || 'chrome',headless:true});
+  try {
+    const base='http://127.0.0.1:'+server.address().port+'/RoxamiArtWorkFlow/';
+    await run(b,process.env.FLOW_URL||base);
+    await mobile(b,process.env.FLOW_URL||base);
+    if (!process.env.FLOW_URL) await run(b,pathToFileURL(path.resolve(__dirname,'..','index.html')).href);
+  } finally {await b.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>server.close());

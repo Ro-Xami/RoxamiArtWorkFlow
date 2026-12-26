@@ -2,11 +2,12 @@
   'use strict';
   const F = globalThis.Flow, S = F.state, $ = F.$;
   const timeline = $('#timeline'), viewer = $('#viewer');
+  $('#workspace').append(timeline);
   let generation = 0, requested = false, forceNext = false, drawing = false;
   let focus = null, timer;
   const sourceFor = id => S.streams.get(id);
   const request = stream => stream.read(S.frame % stream.count);
-  const title = n => F.types[n.type].title;
+  const title = n => F.definition(n).title;
   const status = frame => frame.width + ' × ' + frame.height;
   const lightSettings = F.cleanParams('lighting');
 
@@ -44,19 +45,22 @@
   };
 
   function setIssue(el, node, message) {
-    const file = !F.types[node.type].inputs.length;
+    const file = F.isMedia(node.type);
     const issue = el.querySelector('.missing,.issue');
     const canvas = el.querySelector('canvas');
     if (canvas) canvas.hidden = true;
     if (el.querySelector('.light-handle')) el.querySelector('.light-handle').hidden = true;
     const size = el.querySelector('.size');
     if (size) size.textContent = '';
+    const readout = el.querySelector('.readout');
+    if (readout) readout.textContent = '';
     issue.classList.toggle('error', !file);
     issue.innerHTML = (file ? F.icon('Upload') : '') + F.escape(message);
   }
 
   async function drawNode(node, revision, force) {
     const el = F.element(node.id), stream = sourceFor(node.id);
+    if (el.lastStream === stream && stream.count === 1 && !el.querySelector('.stale')) return;
     const preview = el.querySelector('.preview');
     const download = el.querySelector('.download-node');
     if (download) {
@@ -68,17 +72,27 @@
       setIssue(el, node, stream.problem);
       return;
     }
-    if (!force && !S.live && !viewer.open && F.types[node.type].inputs.length) {
+    if (!force && !S.live && !viewer.open && !F.isMedia(node.type)) {
       if (preview) preview.classList.add('stale');
       return;
     }
     try {
-      const frame = await request(stream);
+      const frame = stream.preview ? await stream.preview(S.frame % stream.count) : await request(stream);
       if (generation !== revision || !el.isConnected) return;
       el.querySelector('.missing,.issue').textContent = '';
+      const readout = el.querySelector('.readout');
+      if (readout && frame.values) {
+        if (node.type === 'color') {
+          readout.textContent = node.params.color.toUpperCase();
+          readout.style.setProperty('--swatch', node.params.color);
+        } else {
+          const seconds = node.type === 'time' && node.params.mode === 'seconds';
+          readout.textContent = frame.values.map(v => Number(v.toFixed(3))).join(', ') + (seconds ? ' s' : '');
+        }
+      }
       const size = el.querySelector('.size');
       if (size) size.textContent = status(frame) + (stream.count > 1 ? ' · ' + stream.count + ' 帧' : '');
-      if (node.type === 'load-image' && stream.count > 1) {
+      if (node.type === 'load-image' && stream.count > 1 && stream.asset) {
         const file = stream.asset.files[S.frame % stream.count];
         const button = el.querySelector('.file-line');
         button.title = file.name;
@@ -93,6 +107,7 @@
         preview.classList.remove('stale');
         if (node.type === 'lighting') handle(preview, node.enabled && node.params);
       }
+      el.lastStream = stream;
     } catch (error) {
       if (revision === generation) setIssue(el, node, F.issue(error));
     }
@@ -105,14 +120,41 @@
     requested = true;
   }
 
+  F.monitorOutput = () => {
+    const id = S.monitorId;
+    const node = F.node(id) || F.rootGraph().nodes.find(n=>n.id===id);
+    const stream = sourceFor(id) || S.parents[0]?.streams.get(id);
+    return node && stream ? { stream,format:node.params.format } : null;
+  };
+  F.redrawMonitor = () => schedule(S.live);
+  async function drawMonitor(revision,force) {
+    const area = $('.monitor-image');
+    if (!area || area.hidden || !S.live && !force) return;
+    const output = F.monitorOutput();
+    if (!output) return;
+    const canvas=area.querySelector('canvas'), label=area.querySelector('span');
+    const size=area.parentElement.querySelector('small');
+    try {
+      const frame = await request(output.stream);
+      if (revision!==generation || !area.isConnected) return;
+      label.textContent='';
+      size.textContent=status(frame);
+      showFrame(canvas, frame, Math.min(area.clientWidth/frame.width,area.clientHeight/frame.height));
+    } catch(e) {
+      if (revision!==generation) return;
+      canvas.hidden=true; label.textContent=F.issue(e); size.textContent='';
+    }
+  }
+
   async function render() {
     const revision = generation, force = forceNext;
     requested = false;
     forceNext = false;
     drawing = true;
     try {
-      await Promise.all([...S.graph.nodes.map(n => drawNode(n, revision, force)), drawViewer(revision)]);
-      if (generation === revision) {
+      if (viewer.open) await drawViewer(revision);
+      else await Promise.all([drawMonitor(revision,force), ...S.graph.nodes.map(n => drawNode(n, revision, force))]);
+      if (generation === revision && !viewer.open && !S.playing) {
         F.drawWires();
         F.drawMap();
       }
@@ -132,19 +174,36 @@
   }
 
   function updateTimeline() {
-    const active = focus ? sourceFor(focus.id)?.count || 1 : Math.max(1, ...Array.from(S.streams.values(), s => s.count));
-    S.count = active;
+    const streams = focus ? [viewerStream()] : [...S.streams.values()];
+    const monitored = !focus && S.shelf==='params' && !S.hideMonitor && F.monitorOutput();
+    if (monitored) streams.push(monitored.stream);
+    const animated = streams.filter(s => s.timed);
+    const timed = !!animated.length;
+    S.count = Math.max(1, ...(timed ? animated : streams).map(s => s.count));
     if (S.count <= 1 && S.playing) F.pause();
     S.frame = Math.min(S.frame, S.count - 1);
-    timeline.hidden = S.count < 2;
-    document.body.classList.toggle('sequence', S.count > 1);
+    $('#duration-label').hidden = !timed;
+    timeline.hidden = S.count < 2 && !timed;
+    document.body.classList.toggle('sequence', !timeline.hidden);
     $('#seek').max = S.count - 1;
     $('#seek').value = S.frame;
     $('#counter').textContent = (S.frame + 1) + ' / ' + S.count;
     F.rangeStyle($('#seek'));
   }
   F.refresh = (force = false) => {
-    S.streams = F.plan(S.graph, S.assets, S.streams);
+    // Reuse the inner streams of the root plan, so the current subgraph and
+    // the pinned final output are always evaluating the very same parameters.
+    let active;
+    if (S.parents.length) {
+      const root = { ...F.rootGraph(), ...F.clockSettings(S.graph) };
+      active = F.plan(root,S.assets,S.parents[0].streams);
+      for (const parent of S.parents) {
+        if (!active) break;
+        parent.streams=active;
+        active=active.get(parent.id)?.inside;
+      }
+    }
+    S.streams = active || F.plan(S.graph, S.assets, S.streams, S.bindings);
     updateTimeline();
     schedule(force);
   };
@@ -170,6 +229,13 @@
   $('#fps').onchange = e => {
     S.graph.fps = F.clamp(Math.round(+e.target.value) || 12, 1, 60);
     e.target.value = S.graph.fps;
+    F.refresh(true);
+    F.record();
+  };
+  $('#duration').onchange = e => {
+    S.graph.duration = F.clamp(Math.round(+e.target.value * 100) / 100 || 2, .01, 300);
+    e.target.value = S.graph.duration;
+    F.refresh(true);
     F.record();
   };
 
@@ -201,14 +267,15 @@
     const normal = sourceFor(parts.normal.id);
     const base = sourceFor(parts.base.id);
     return {
-      count: normal.count,
+      count: normal.count, timed: normal.timed,
       read: async i => {
-        const a = await normal.read(i), b = await base.read(i);
+        const a = await normal.read(i), b = await base.read(i % base.count);
         return { ...F.illuminate(a, b, lightSettings), name: b.name + '_lit' };
       }
     };
   }
 
+  F.viewerOutput = () => ({ stream: viewerStream(), format: F.node(focus.id).params.format || 'image/png' });
   function viewTransform() {
     if (!focus?.frame) return;
     const stage = viewer.querySelector('.stage');
@@ -261,6 +328,7 @@
     if (!id) return;
     const stream = sourceFor(id);
     if (!stream || stream.problem) return F.notify(stream?.problem || '请连接图像', true);
+    const resume = S.playing;
     F.pause();
     const node = F.node(id), parts = channels(id);
     focus = { id, parts, fit: true, z: 1, x: 0, y: 0 };
@@ -270,7 +338,7 @@
     const choices = outputs.length > 1 ? '<select class="field" aria-label="选择输出">' + outputs.map((item, i) =>
       `<option value="${item.id}"${item.id === id ? ' selected' : ''}>输出 ${i+1} · ${F.types.export.params[0].options[item.params.format]}</option>`).join('') + '</select>' : '';
     const { actionIcon, icon } = F;
-    viewer.innerHTML = `<div class="dialog-head"><h2>${title(node)}</h2>${choices}<span class="meta"></span>
+    viewer.innerHTML = `<div class="dialog-head"><h2>${F.escape(title(node))}</h2>${choices}<span class="meta"></span>
         <button class="btn primary" data-do="view-export">${icon('Download')}导出</button>
         ${actionIcon('X', 'close', '关闭预览', 'close')}</div>
       <div class="stage checker"><canvas width="1" height="1" hidden></canvas><span class="light-handle" hidden></span><span class="failure"></span></div>
@@ -286,6 +354,7 @@
         parts.mode = tab.dataset.channel;
         viewer.querySelector('.chosen')?.classList.remove('chosen');
         tab.classList.add('chosen');
+        updateTimeline();
         schedule(true);
       };
     }
@@ -319,6 +388,7 @@
     stage.ondblclick = () => { focus.fit = true; viewTransform(); };
     updateTimeline();
     schedule(true);
+    if (resume) F.play();
   };
   F.viewAction = name => {
     if (!focus) return;
@@ -329,18 +399,18 @@
       viewTransform();
     }
     if (name === 'view-fit') { focus.fit = true; viewTransform(); }
-    if (name === 'view-export') {
-      const node = F.node(focus.id);
-      F.export([{ stream: viewerStream(), format: node.params.format || 'image/png' }]);
-    }
+    if (name === 'view-export') F.export([F.viewerOutput()]);
   };
   viewer.onclose = () => {
     F.pause();
     focus = null;
-    document.body.append(timeline);
+    $('#workspace').append(timeline);
     viewer.replaceChildren();
     updateTimeline();
     schedule(true);
   };
-  window.addEventListener('resize', viewTransform);
+  window.addEventListener('resize', () => {
+    viewTransform();
+    if (S.shelf==='params') F.redrawMonitor();
+  });
 })();

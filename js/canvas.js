@@ -2,7 +2,16 @@
   'use strict';
   const F = globalThis.Flow, S = F.state, $ = F.$;
   const space = $('#workspace'), world = $('#world'), wires = $('#wires'), map = $('#minimap');
-  let gesture = null, mapFrame = null;
+  let gesture = null, mapFrame = null, lastTap = null;
+  function doubleTap(id) {
+    const now = performance.now();
+    if (lastTap && id === lastTap.id && now-lastTap.time < 440) {
+      lastTap = null;
+      return true;
+    }
+    lastTap = {id,time:now};
+    return false;
+  }
   const points = new Map();
   const area = () => space.getBoundingClientRect();
   const local = (x, y) => ({ x: x - area().left, y: y - area().top });
@@ -15,6 +24,11 @@
   };
   function bounds(nodes) {
     const all = nodes.map(rect);
+    const ids = new Set(nodes.map(n => n.id));
+    for (const group of S.graph.groups) if (group.members.every(id=>ids.has(id))) {
+      const r = F.groupBounds(group);
+      if (r) all.push({left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h});
+    }
     const x = Math.min(...all.map(r => r.left)), y = Math.min(...all.map(r => r.top));
     return { x, y, w: Math.max(...all.map(r => r.right)) - x, h: Math.max(...all.map(r => r.bottom)) - y };
   }
@@ -42,8 +56,8 @@
       const b = bounds(subset);
       const w = space.clientWidth, h = space.clientHeight;
       const side = w > 1100 ? 54 : w > 650 ? 28 : 18;
-      const top = narrow ? 73 : h > 720 ? 35 : 23;
-      const bottom = (S.count > 1 && narrow) ? 132 : Math.max(74, map.offsetHeight + 34);
+      const top = narrow || S.parents.length ? 73 : !$('#resolution').hidden ? 60 : h > 720 ? 35 : 23;
+      const bottom = document.body.classList.contains('sequence') && (narrow || w < 791) ? 132 : Math.max(74, map.offsetHeight + 34);
       const ceiling = focus ? 1.35 : w > 1600 && h > 930 ? 1.15 : 1;
       const z = F.clamp(Math.floor(100 * Math.min((w - side * 2) / b.w, (h - top - bottom) / b.h)) / 100, .12, ceiling);
       S.view = { x: Math.round((w - b.w * z) / 2 - b.x * z),
@@ -140,6 +154,7 @@
       el.style.left = node.x + 'px';
       el.style.top = node.y + 'px';
     }
+    F.drawGroups();
     F.drawWires();
     F.drawMap();
   }
@@ -175,7 +190,7 @@
     gesture = null;
     $('#marquee').hidden = true;
     space.classList.remove('panning');
-    $('.socket.target')?.classList.remove('target');
+    $('.socket.target')?.classList.remove('target','incompatible');
     const draft = $('.draft');
     if (draft) draft.setAttribute('d', '');
   }
@@ -212,10 +227,15 @@
   function drawCable(e) {
     const g = gesture;
     if (!g.socket.isConnected) return release();
-    $('.socket.target')?.classList.remove('target');
+    $('.socket.target')?.classList.remove('target','incompatible');
     const target = findPort(e.clientX, e.clientY);
     const valid = target && target.dataset.dir !== g.socket.dataset.dir;
-    if (valid) target.classList.add('target');
+    if (valid) {
+      const [out,input]=target.dataset.dir==='out' ? [target,g.socket] : [g.socket,target];
+      const src=F.node(out.closest('.node').dataset.id), dst=F.node(input.closest('.node').dataset.id);
+      target.classList.add('target');
+      target.classList.toggle('incompatible',src===dst || !F.compatible(src,dst,input.dataset.port));
+    }
     const b = valid ? portPoint(target) : F.clientToWorld(e.clientX, e.clientY);
     const a = portPoint(g.socket);
     const draft = $('.draft');
@@ -265,6 +285,12 @@
     } else if (pan) {
       gesture = { kind: 'pan', p, view: { ...S.view } };
       space.classList.add('panning');
+    } else if (e.target.closest('.group-title')) {
+      const frame = e.target.closest('[data-frame]').dataset.frame;
+      const group = S.graph.groups.find(g => g.id === frame);
+      F.select(group.members);
+      const original = group.members.map(id => ({id, x:F.node(id).x, y:F.node(id).y}));
+      gesture = {kind:'move', frame, original, p};
     } else if (e.target.closest('.socket')) {
       const socket = e.target.closest('.socket');
       if (e.altKey) {
@@ -366,13 +392,20 @@
       }
     } else if (g.kind === 'move') {
       if (g.moved) F.record();
-      else if (S.view.z < .62 && matchMedia('(max-width:680px)').matches) {
+      else if (g.frame) {
+        if (doubleTap(g.frame)) F.editFrame(S.graph.groups.find(group=>group.id===g.frame));
+      } else if (S.view.z < .62 && matchMedia('(max-width:680px)').matches) {
         F.select([g.id]);
         F.fit([F.node(g.id)]);
+      } else if (F.node(g.id)?.inner) {
+        if (doubleTap(g.id)) F.enterEffect(g.id);
       } else if (g.preview) {
-        if (!F.types[F.node(g.id).type].inputs.length) F.choose(g.id);
+        if (F.isMedia(F.node(g.id).type) && !S.bindings.has(F.node(g.id).key)) F.choose(g.id);
         else F.showViewer(g.id);
-      } else if (!e.shiftKey && !e.ctrlKey && !e.metaKey) F.select([g.id]);
+      } else if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        F.select([g.id]);
+        if (doubleTap(g.id)) F.fit([F.node(g.id)]);
+      }
     } else if (g.kind === 'light') F.record();
     else if (g.kind !== 'marquee') F.draft();
   });
@@ -395,7 +428,9 @@
     release();
     const node = e.target.closest('.node');
     const edge = e.target.closest('[data-edge]');
-    if (node) F.nodeMenu(node.dataset.id, e.clientX, e.clientY);
+    const frame = e.target.closest('[data-frame]');
+    if (frame) F.frameMenu(frame.dataset.frame,e.clientX,e.clientY);
+    else if (node) F.nodeMenu(node.dataset.id, e.clientX, e.clientY);
     else if (edge) {
       const connection = S.graph.connections[+edge.dataset.edge];
       F.select([], connection);
@@ -403,7 +438,10 @@
         ['Plus', '插入节点', () => F.addMenu(e.clientX, e.clientY, connection)],
         ['Unplug', '断开连接', F.removeSelected, 'Delete', 'danger']
       ]);
-    } else F.addMenu(e.clientX, e.clientY);
+    } else if (S.selected.size > 1) F.menu(e.clientX,e.clientY,[
+      ['Plus','添加节点',()=>F.addMenu(e.clientX,e.clientY)],...F.selectionMenu()
+    ]);
+    else F.addMenu(e.clientX, e.clientY);
   });
   space.addEventListener('dragover', e => {
     e.preventDefault();
@@ -420,7 +458,9 @@
     space.classList.remove('drop');
     const p = F.clientToWorld(e.clientX, e.clientY);
     const type = e.dataTransfer.getData('application/x-roxami-node');
-    if (Object.hasOwn(F.types, type)) {
+    const effect = e.dataTransfer.getData('application/x-roxami-effect');
+    if (effect) F.useEntry(effect,p,false,S.graph.connections[e.target.closest('[data-edge]')?.dataset.edge]);
+    else if (Object.hasOwn(F.types, type) && type !== 'effect') {
       const hit = e.target.closest('[data-edge]');
       F.addNode(type, p, hit && S.graph.connections[+hit.dataset.edge]);
     } else if (e.dataTransfer.files.length) {

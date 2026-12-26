@@ -11,14 +11,17 @@
     F.refresh(force);
     if (fit) F.fit();
   };
-  function replace(graph) {
+  F.replace = replace;
+  function replace(graph, animate = false) {
     F.pause();
     F.cancelGesture();
-    S.graph = graph;
+    F.loadContext(graph);
     S.frame = 0;
     S.selected = new Set(F.primary() ? [F.primary().id] : []);
+    F.setSection(graph.nodes.some(n => F.types[n.type].material) ? 'fx' : 'image');
     F.rebuild(true, true);
     F.record();
+    if (animate && S.count > 1 && !matchMedia('(prefers-reduced-motion: reduce)').matches) F.play();
   }
   function addReference(type, x, y, asset) {
     if (S.graph.nodes.length >= 300) throw Error('画布节点数量已达上限');
@@ -31,8 +34,9 @@
   F.addNode = (type, point, edge, from, asset) => {
     const def = F.types[type];
     if (!def) return;
+    if (def.recipe && S.parents.length>=8) return F.notify('子图层数已达上限',true);
     if (S.graph.nodes.length >= 300) return F.notify('画布节点数量已达上限', true);
-    if (edge && (!def.inputs.length || !def.output)) return F.notify('此节点不能插入连线', true);
+    if (edge && !F.canInsert(edge, type)) return F.notify('此节点不能插入连线', true);
     const auto = !point || !!edge || !!from;
     const anchor = !point && S.selected.size === 1 ? selected()[0] : null;
     const source = edge ? F.node(edge.fromNodeId) : from ? F.node(from) : anchor && F.types[anchor.type].output ? anchor : null;
@@ -41,9 +45,10 @@
       point = F.clientToWorld(x, y);
     }
     const node = addReference(type, Math.round(point.x - 133), Math.round(point.y - 54), asset);
-    if (source && def.inputs.length) {
+    const port = source && F.preferredPort(source, node);
+    if (port) {
       if (edge) S.graph.connections.splice(S.graph.connections.indexOf(edge), 1);
-      F.connect(S.graph, source.id, node.id, def.inputs[0]);
+      F.connect(S.graph, source.id, node.id, port);
       if (edge) F.connect(S.graph, node.id, edge.toNodeId, edge.toPort);
       if (type === 'lighting' && source.type === 'pixel-normal') {
         const original = S.graph.connections.find(c => c.toNodeId === source.id);
@@ -57,7 +62,7 @@
       S.fitted = false;
       F.record();
     }
-    if (!def.inputs.length && !asset && !from && !edge) F.choose(node.id);
+    if (F.isMedia(type) && !asset && !from && !edge) F.choose(node.id);
     return node;
   };
 
@@ -65,6 +70,7 @@
     if (S.edge) S.graph.connections = S.graph.connections.filter(c => c !== S.edge);
     else if (S.selected.size) {
       S.graph.nodes = S.graph.nodes.filter(n => !S.selected.has(n.id));
+      F.removeMembers(S.graph,S.selected);
       S.graph.connections = S.graph.connections.filter(c => !S.selected.has(c.fromNodeId) && !S.selected.has(c.toNodeId));
     } else return;
     S.edge = null;
@@ -78,7 +84,8 @@
     clipboard = {
       nodes: structuredClone(nodes),
       edges: S.graph.connections.filter(c => S.selected.has(c.toNodeId) && S.selected.has(c.fromNodeId)),
-      assets: new Map(nodes.filter(n => n.asset).map(n => [n.asset, S.assets.get(n.asset)]))
+      groups: structuredClone(S.graph.groups.filter(g=>g.members.every(id=>S.selected.has(id)))),
+      assets: new Map([...F.walk({nodes})].filter(n => n.asset).map(n => [n.asset, S.assets.get(n.asset)]))
     };
   }
   function paste() {
@@ -91,10 +98,21 @@
       const node = addReference(n.type, n.x, n.y, n.asset);
       if (n.asset) S.assets.set(n.asset, clipboard.assets.get(n.asset));
       node.params = { ...n.params };
+      if (n.inner) {
+        node.inner = F.deserialize(F.blueprint(n.inner));
+        const originals = [...F.walk(n.inner)];
+        [...F.walk(node.inner)].forEach((inner,i) => {
+          const id = originals[i].asset;
+          if (id) { inner.asset = id; S.assets.set(id,clipboard.assets.get(id)); }
+        });
+      }
       node.enabled = n.enabled;
       ids.set(n.id, node.id);
     }
     for (const edge of clipboard.edges) F.connect(S.graph, ids.get(edge.fromNodeId), ids.get(edge.toNodeId), edge.toPort);
+    for (const group of clipboard.groups) {
+      S.graph.groups.push(F.makeGroup(group.name,group.color,group.members.map(id=>ids.get(id))));
+    }
     S.selected = new Set(ids.values());
     F.rebuild();
     F.record();
@@ -127,13 +145,105 @@
       null, ['Trash2', '删除节点', F.removeSelected, 'Delete', 'danger']
     ];
     if (def.params.length) list.splice(4, 0, ['RotateCcw', '重置参数', () => reset(node)]);
-    if (!def.inputs.length) list.unshift(['FolderOpen', '选择素材', () => F.choose(id)]);
+    list.splice(2,0,...F.selectionMenu());
+    if (node.inner) list.unshift(['Blocks','编辑子图',()=>F.enterEffect(id)],['Save','保存特效',()=>F.saveEffect(node.inner)],
+      ['FileDown','导出特效',()=>F.saveEffect(node.inner,true)],null);
+    if (F.isMedia(node.type) && !S.bindings.has(node.key)) list.unshift(['FolderOpen', '选择素材', () => F.choose(id)]);
     F.menu(x, y, list);
   };
 
   function saveProject() {
-    F.download(new Blob([F.serialize(S.graph)], { type: 'application/json' }), F.safeName(S.graph.name) + '.json');
+    return F.saveDocument();
   }
+  function presets() {
+    F.pause();
+    const featured = ['portal','hologram','vortex','burn','flow','glint','arcs','neon'];
+    const keys = [...new Set([...featured, ...Object.keys(F.presets)])];
+    const entries = keys.map(key => {
+      const graph = F.presets[key]();
+      graph.fxWidth = graph.fxHeight = 168;
+      const last = graph.nodes.find(n => n.type === 'export');
+      const stream = F.plan(graph, S.assets).get(last.id);
+      return { key, graph, stream, effect:!!F.types[key]?.recipe };
+    });
+    const tabs = [['all','全部'],['fx','特效子图'],['base','基础工作流']];
+    F.dialog('工作流模板', '<div class="template-grid">' + entries.map(({ key, graph, stream, effect }) =>
+      `<div class="template" data-family="${effect?'fx':'base'}">
+        <button data-preset="${key}"><span class="thumb checker"><canvas width="1" height="1"></canvas></span>
+        <span>${F.escape(graph.name)}${F.icon(stream.timed ? 'Play' : 'Image')}</span></button>
+        ${effect ? '<button class="inspect" title="打开子图" aria-label="打开'+F.escape(graph.name)+'子图">'+F.icon('Blocks')+'</button>' : ''}
+      </div>`
+    ).join('') + '</div>');
+    const dialog = $('#dialog');
+    const filter = document.createElement('div');
+    filter.className = 'template-filter';
+    filter.innerHTML = tabs.map(([id,label])=>`<button data-family-filter="${id}" aria-pressed="${id==='all'}">${label}</button>`).join('');
+    dialog.querySelector('.dialog-head').insertBefore(filter,dialog.querySelector('.close'));
+    filter.onclick = e => {
+      const family = e.target.dataset.familyFilter;
+      if (!family) return;
+      for (const el of filter.children) el.setAttribute('aria-pressed',String(el===e.target));
+      for (const el of dialog.querySelectorAll('.template')) el.hidden = family!=='all' && family!==el.dataset.family;
+      dialog.scrollTop=0;
+    };
+    dialog.scrollTop=0;
+    let hover = null;
+    const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    for (const { key, stream } of entries) {
+      const card = dialog.querySelector('[data-preset="' + key + '"]');
+      const open = edit => {
+        dialog.close();
+        const graph = F.presets[key]();
+        replace(graph, !edit);
+        if (edit) F.enterEffect(graph.nodes.find(n=>n.inner).id);
+      };
+      card.onclick = () => open(false);
+      if (card.nextElementSibling) card.nextElementSibling.onclick = () => open(true);
+      const paint = async (index, token) => {
+        if (!dialog.open || !card.isConnected || token && hover!==token) return;
+        try {
+          const {width,height,data} = await stream.read(index);
+          if (!card.isConnected || token && hover!==token) return;
+          const canvas = card.querySelector('canvas');
+          canvas.width = width; canvas.height = height;
+          canvas.getContext('2d').putImageData(new ImageData(data,width,height),0,0);
+          if (token) setTimeout(()=>paint((index+2)%stream.count,token),70);
+        } catch(e) { F.notify(F.issue(e),true); }
+      };
+      paint(0);
+      if (motion && stream.timed) {
+        card.onpointerenter = () => { hover = {}; paint(2,hover); };
+        card.onpointerleave = () => { hover=null; paint(0); };
+      }
+    }
+  }
+
+  function resolution() {
+    F.dialog('材质渲染尺寸', `<form class="size-form">
+      <div class="size-row">
+        <label>宽度<input name="width" class="field" type="number" required min="1" max="4096" value="${S.graph.fxWidth}"></label>
+        ${F.icon('X')}
+        <label>高度<input name="height" class="field" type="number" required min="1" max="4096" value="${S.graph.fxHeight}"></label>
+      </div>
+      <div class="size-row">${[128,256,512,1024].map(n => '<button class="btn" type="button" data-size="'+n+'">'+n+'²</button>').join('')}</div>
+      <div class="dialog-actions"><button class="btn" type="button" data-do="close">取消</button>
+        <button class="btn primary" type="submit">应用</button></div>
+    </form>`);
+    const form = $('.size-form');
+    const { width, height } = form.elements;
+    for (const button of form.querySelectorAll('[data-size]')) {
+      button.onclick = () => { width.value = height.value = button.dataset.size; };
+    }
+    form.onsubmit = e => {
+      e.preventDefault();
+      S.graph.fxWidth = +width.value;
+      S.graph.fxHeight = +height.value;
+      $('#dialog').close();
+      F.rebuild(S.fitted, true);
+      F.record();
+    };
+  }
+
   function projectMenu() {
     const b = $('#project').getBoundingClientRect();
     const live = () => {
@@ -152,8 +262,10 @@
         F.record();
       })],
       ['FolderOpen', '打开工作流', () => $('#graph-file').click(), 'Ctrl+O'],
-      ['Save', '保存工作流', saveProject, 'Ctrl+S'],
-      null, ['Box', '像素法线示例', () => replace(F.example())],
+      ['Save', S.parents.length ? '保存特效' : '保存工作流', saveProject, F.bindings.save],
+      ['FileDown', S.parents.length ? '导出特效文件' : '导出工作流文件', ()=>F.saveDocument(true), F.bindings.downloadProject],
+      ['FolderCog','资源库',()=>F.toggleShelf('library'),F.bindings.shelf],
+      null, ['LayoutTemplate', '工作流模板', presets],
       [S.live ? 'EyeOff' : 'Eye', S.live ? '关闭实时预览' : '开启实时预览', live],
       ['RefreshCw', '刷新预览', () => F.refresh(true)],
       ['Keyboard', '快捷键', F.keys, '?'],
@@ -161,14 +273,8 @@
         () => replace({ ...F.empty(), name: S.graph.name })), '', 'danger']
     ]);
   }
-  async function openProject(file) {
-    try {
-      if (file.size > 5 * 1024 * 1024) throw Error('工作流文件过大');
-      const data = JSON.parse(await file.text());
-      replace(F.deserialize(data, F.baseName(file.name)));
-    } catch (error) {
-      F.notify(error instanceof SyntaxError ? '无法解析工作流文件' : F.issue(error), true);
-    }
+  function openProject(file) {
+    return F.openDataFile(file);
   }
 
   async function job(label, task, show = true) {
@@ -205,7 +311,7 @@
   F.choose = id => {
     if (S.busy) return;
     fileTarget = id;
-    const video = F.node(id).type === 'video-frames';
+    const video = F.lookup(id).type === 'video-frames';
     picker.accept = video ? 'video/*' : 'image/*';
     picker.multiple = !video;
     picker.value = '';
@@ -213,11 +319,20 @@
   };
   F.acceptFiles = (files, targetId, point) => {
     if (!files.length) return;
-    if (files.length === 1 && /\.json$/i.test(files[0].name)) return openProject(files[0]);
+    if (files.some(file=>/\.zip$/i.test(file.name))) return F.importEntries(files);
+    if (files.length === 1 && /\.json$/i.test(files[0].name)) return F.openDataFile(files[0],point);
+    if (files.every(file=>/\.json$/i.test(file.name))) return F.importEntries(files);
     const video = files[0].type.startsWith('video/') || /\.(mp4|mov|webm|ogv|m4v)$/i.test(files[0].name);
     const kind = video ? 'video-frames' : 'load-image';
-    let node = F.node(targetId);
-    if (node?.type !== kind) node = S.graph.nodes.find(n => n.type === kind && (!n.asset || n.asset === 'sample'));
+    let node = F.lookup(targetId);
+    if (!video && node?.inner) {
+      const tex = F.definition(node).pins.find(p=>p.node.type==='texture-param');
+      const upstream = tex && S.graph.connections.find(c=>c.toNodeId===node.id && c.toPort===tex.name);
+      if (tex) node = upstream ? F.node(upstream.fromNodeId) : tex.node;
+    }
+    if (node?.type !== kind && (video || node?.type !== 'texture-param')) {
+      node = S.graph.nodes.find(n => (n.type === kind || (!video && n.type === 'texture-param')) && (!n.asset || n.asset === 'sample'));
+    }
     if (video && files.length !== 1) return F.notify('一次请选择一个视频', true);
     return job('正在导入', async progress => {
       const asset = video ? await F.videoAsset(files[0]) : await F.imageAsset(files, progress);
@@ -229,7 +344,7 @@
       else {
         node.asset = id;
         node.enabled = true;
-        S.selected = new Set([node.id]);
+        if (F.node(node.id)) S.selected = new Set([node.id]);
         F.rebuild(S.fitted, true);
         F.record();
       }
@@ -259,7 +374,35 @@
     F.export(bundle(outputs));
   }
 
-  const commands = {
+  F.saveMonitorFrame = () => {
+    const output = F.monitorOutput();
+    if (output) saveFrame(output);
+  };
+  function saveFrame(output) {
+    if (!output && $('#viewer').open) output = F.viewerOutput();
+    if (!output) {
+      const nodes = [...activeOutputs(), ...selected(), ...S.graph.nodes.slice().reverse()];
+      const target = nodes.find(n => n.enabled && S.streams.get(n.id)?.count > 1)
+        || nodes.find(n => n.enabled && S.streams.get(n.id)?.count);
+      if (!target) return F.notify('没有可导出的画面', true);
+      output = bundle([target])[0];
+    }
+    const { stream, format } = output;
+    const i = S.frame % stream.count;
+    F.export([{ format, stream: { count: 1, read: async () => {
+      const frame = await stream.read(i);
+      return { ...frame, name: frame.name + '_' + String(i + 1).padStart(4, '0') };
+    } } }]);
+  }
+  const commands = F.commands = {
+    duplicate,copy,remove:F.removeSelected,ungroup:F.ungroup, selectAll:()=>F.select(S.graph.nodes.map(n=>n.id)),
+    search:()=>{ F.toggleLibrary(false); $('#filter').focus(); },
+    shelf:()=>F.toggleShelf('library'),params:()=>F.toggleShelf('params'),downloadProject:()=>F.saveDocument(true),
+    presets, resolution, 'save-frame': ()=>saveFrame(),
+    monitor:id=>{S.monitorId=id; S.hideMonitor=false; F.toggleShelf('params',true);},
+    'enter-effect':id=>F.enterEffect(id), 'pick-texture':(_,el)=>F.choose(el.closest('[data-model]').dataset.model),
+    group:()=>F.groupSelected(), 'make-effect':()=>F.collapseSelected(),
+    'back-effect':()=>F.exitEffect(), 'save-effect':()=>F.saveEffect(S.graph),
     undo: () => F.travel(true), redo: () => F.travel(false),
     open: () => $('#graph-file').click(), save: saveProject,
     run, export: exportAll, library: () => F.toggleLibrary(), keys: F.keys,
@@ -293,6 +436,7 @@
   $('#project').onclick = projectMenu;
   $('#live').onchange = e => {
     S.live = e.target.checked;
+    if (!S.live) F.pause();
     F.refresh(S.live);
     F.draft();
   };
@@ -310,6 +454,7 @@
   document.addEventListener('keydown', e => {
     if (S.busy) return;
     if (e.key === 'Escape') {
+      if (!e.target.closest('input,select,textarea') && !$('dialog[open]') && $('#menu').hidden && S.parents.length) F.exitEffect();
       F.hideMenu();
       F.cancelGesture();
       return;
@@ -324,29 +469,12 @@
       return;
     }
     if ($('dialog[open]')) return;
-    if (mod) {
-      const command = {
-        z: e.shiftKey ? commands.redo : commands.undo, y: commands.redo, s: saveProject,
-        o: commands.open, e: exportAll, enter: run, d: duplicate, c: copy,
-        a: () => F.select(S.graph.nodes.map(n => n.id)),
-        '0': commands['reset-zoom'], '=': commands.plus, '+': commands.plus, '-': commands.minus
-      }[key];
-      if (command) { e.preventDefault(); command(); }
-      return;
-    }
-    if (e.altKey) return;
-    if (key === ' ') {
+    if (!mod && !e.altKey && key === ' ') {
       e.preventDefault();
       if (!e.repeat) { S.space = true; F.tool(S.mode); }
       return;
     }
-    const shortcuts = {
-      delete: F.removeSelected, backspace: F.removeSelected, f: commands.fit, l: commands.layout,
-      h: commands.hand, v: commands.pointer, tab: commands.add, '?': F.keys,
-      '/': () => { F.toggleLibrary(false); $('#filter').focus(); },
-      arrowleft: commands.prev, arrowright: commands.next
-    };
-    const command = shortcuts[key];
+    const command = commands[F.actionFromKey(e)];
     if (command) { e.preventDefault(); command(); }
   });
   function releaseSpace() { S.space = false; F.tool(S.mode); }
@@ -356,6 +484,8 @@
   matchMedia('(max-width:860px)').addEventListener('change', e => F.toggleLibrary(e.matches));
   async function init() {
     await F.restore();
+    F.updateHints();
+    F.setSection(S.graph.nodes.some(n => F.types[n.type].material) ? 'fx' : 'image');
     const primary = F.primary();
     if (primary) S.selected.add(primary.id);
     S.ready = true;
@@ -363,6 +493,7 @@
     F.beginHistory();
     F.rebuild(S.fitted, true);
     F.transform();
+    if (F.presetKey && S.live && S.count > 1 && !matchMedia('(prefers-reduced-motion: reduce)').matches) F.play();
   }
   init().catch(error => F.notify(F.issue(error), true));
 })();

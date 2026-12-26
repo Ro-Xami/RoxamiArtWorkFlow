@@ -13,7 +13,7 @@ require('../js/pixel-normal.js');
 const F = globalThis.Flow;
 const server = http.createServer((req, res) => {
   const base = '/RoxamiArtWorkFlow/';
-  const filename = req.url.slice(base.length) || 'index.html';
+  const filename = req.url.slice(base.length).split('?')[0] || 'index.html';
   if (!req.url.startsWith(base) || !/^(?:(?:js|assets)\/)?[a-zA-Z0-9_.-]+\.(js|html|css|svg|png)$/.test(filename)) {
     res.writeHead(404).end();
     return;
@@ -312,7 +312,8 @@ async function checkVideo(page) {
   console.log('WebM → pixel normals → ZIP OK');
 }
 
-(async () => {
+module.exports = { server, sample, download };
+if (require.main === module) (async () => {
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   const browser = await chromium.launch({ channel: process.env.BROWSER || 'chrome', headless: true });
   try {

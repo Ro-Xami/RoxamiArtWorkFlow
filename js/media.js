@@ -128,7 +128,7 @@
   function checksum(bytes) {
     let crc = 0xffffffff;
     for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[i]) & 255];
-    return ~crc;
+    return (~crc) >>> 0;
   }
 
   function chunk(type, bytes) {
@@ -228,6 +228,34 @@
         return new Blob([...files, ...directory, end.buffer], { type: 'application/zip' });
       }
     };
+  };
+
+  // Read only the uncompressed JSON entries created by the library exporter.
+  // File paths from the archive are never used for filesystem writes.
+  F.libraryFiles = async file => {
+    const files = [];
+    const decoder = new TextDecoder('utf-8',{fatal:true});
+    const invalid = () => Error('请导入本工具的资源库 ZIP，其他压缩包请解压后选择文件夹');
+    let offset=0;
+    while (offset+4<=file.size) {
+      const header=new DataView(await file.slice(offset,offset+30).arrayBuffer());
+      const magic=header.getUint32(0,true);
+      if (magic===0x02014b50 && files.length) return files;
+      if (magic!==0x04034b50 || header.byteLength<30 || header.getUint16(6,true)!==0x800 ||
+          header.getUint16(8,true)!==0 || files.length>=4096) throw invalid();
+      const size=header.getUint32(18,true), chars=header.getUint16(26,true);
+      if (size!==header.getUint32(22,true) || size>128*1024*1024) throw invalid();
+      const path=decoder.decode(await file.slice(offset+30,offset+30+chars).arrayBuffer());
+      if (!/^(?:shortcuts\.json|(?:Workflows|Materials)\/[^/\\]+\.json)$/i.test(path)) throw invalid();
+      offset += 30+chars+header.getUint16(28,true);
+      const blob=file.slice(offset,offset+size);
+      if (blob.size!==size || checksum(new Uint8Array(await blob.arrayBuffer()))!==header.getUint32(14,true)) {
+        throw Error('资源库文件损坏 · '+path);
+      }
+      files.push(new File([blob],path.split('/').at(-1),{type:'application/json'}));
+      offset+=size;
+    }
+    throw invalid();
   };
 
   F.download = (blob, filename) => {

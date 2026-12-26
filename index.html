@@ -4,10 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#18191e">
-  <meta name="description" content="Roxami Flow 美术节点工作流。在浏览器中处理像素画、生成法线贴图、预览光照并导出图片和序列帧。">
+  <meta name="description" content="Roxami Flow 美术节点工作流。在浏览器中编辑 UV 与材质特效、生成像素法线、预览光照并导出图片、序列帧或图集。">
   <title>Roxami Flow · 美术工作流</title>
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="editor.css?v=4">
+  <link rel="stylesheet" href="shelf.css?v=4">
 </head>
 <body>
   <header id="topbar">
@@ -24,6 +26,8 @@
       <button data-do="redo" data-icon="Redo2" title="重做 (Ctrl+Shift+Z)"></button>
     </div>
     <div class="spacer"></div>
+    <button id="shelf-open" data-panel="library" data-icon="PanelRightOpen" title="资源库"></button>
+    <button id="presets" class="btn" data-do="presets" title="工作流模板"><i data-icon="LayoutTemplate"></i><span>模板</span></button>
     <div class="cluster file-tools">
       <button data-do="open" data-icon="FolderOpen" title="打开工作流 (Ctrl+O)"></button>
       <button data-do="save" data-icon="Save" title="保存工作流 JSON (Ctrl+S)"></button>
@@ -40,6 +44,10 @@
         <h1>节点库</h1>
         <button data-do="library" data-icon="PanelLeftClose" title="收起节点库"></button>
       </div>
+      <div id="sections" role="group" aria-label="节点分类">
+        <button data-section="image" aria-pressed="true">图像</button>
+        <button data-section="fx" aria-pressed="false">材质特效</button>
+      </div>
       <label class="search">
         <i data-icon="Search"></i>
         <input type="search" id="filter" placeholder="搜索节点" aria-label="搜索节点" autocomplete="off">
@@ -55,10 +63,17 @@
     </aside>
     <section id="workspace" aria-label="工作流画布" tabindex="-1">
       <div id="world">
+        <div id="frames"></div>
         <svg id="wires" width="1" height="1" aria-hidden="true"></svg>
         <div id="nodes"></div>
       </div>
       <div id="marquee" hidden></div>
+      <div id="breadcrumbs" class="floating" hidden></div>
+      <div id="selection-tools" class="floating" hidden>
+        <button data-do="group" title="打组 (C)"><i data-icon="Group"></i>打组</button>
+        <button data-do="make-effect" title="封装为特效"><i data-icon="Blocks"></i>封装</button>
+      </div>
+      <button class="floating" id="resolution" data-do="resolution" title="材质渲染尺寸" hidden><i data-icon="Scaling"></i><span></span></button>
       <div id="empty" hidden><button class="btn" data-do="add"><i data-icon="Plus"></i>添加节点</button></div>
       <div class="floating open-tools">
         <button data-do="library" data-icon="PanelLeftOpen" title="展开节点库"></button>
@@ -83,6 +98,18 @@
       </div>
       <div id="minimap" title="拖动定位画布"><svg aria-hidden="true"></svg></div>
     </section>
+    <aside id="shelf" hidden>
+      <div class="shelf-head"><h2>资源库</h2><button data-panel="" data-icon="PanelRightClose" title="收起侧栏"></button></div>
+      <div id="shelf-body"></div>
+    </aside>
+    <nav id="rail" aria-label="资源与设置">
+      <button data-panel="library" data-icon="FolderOpen" title="资源库 (B)"></button>
+      <button data-panel="effects" data-icon="Blocks" title="自定义特效"></button>
+      <button data-panel="params" data-icon="SlidersVertical" title="参数 (I)"></button>
+      <div class="spacer"></div>
+      <button data-panel="keys" data-icon="Keyboard" title="快捷键设置"></button>
+    </nav>
+    <div id="shelf-backdrop" data-panel="" hidden></div>
   </main>
   <div id="timeline" class="floating" hidden>
     <button data-do="prev" data-icon="SkipBack" title="上一帧"></button>
@@ -90,7 +117,9 @@
     <button data-do="next" data-icon="SkipForward" title="下一帧"></button>
     <input id="seek" type="range" min="0" value="0" aria-label="当前帧">
     <output id="counter"></output>
+    <label id="duration-label" hidden><input type="number" id="duration" min="0.01" max="300" step="0.01" value="2" aria-label="时长（秒）"> s</label>
     <label><input type="number" id="fps" min="1" max="60" value="12" aria-label="帧率"> fps</label>
+    <button data-do="save-frame" data-icon="ImageDown" title="导出当前帧"></button>
   </div>
   <div id="menu" role="menu" hidden></div>
   <div id="notifications" role="status" aria-live="polite"></div>
@@ -99,18 +128,30 @@
   <dialog id="busy"><div><span id="busy-label"></span><button data-do="cancel" data-icon="X" title="取消"></button></div><progress max="1" value="0"></progress></dialog>
   <input id="source-file" type="file" hidden multiple accept="image/*">
   <input id="graph-file" type="file" hidden accept=".json,application/json">
-  <script src="assets/icons.js"></script>
+  <input id="import-files" type="file" hidden multiple accept=".json,.zip,application/json,application/zip">
+  <input id="folder-input" type="file" hidden webkitdirectory multiple>
+  <script src="assets/icons.js?v=4"></script>
   <script src="assets/sample.js"></script>
-  <script src="js/graph.js"></script>
-  <script src="js/pixel-normal.js"></script>
-  <script src="js/perfect-pixel.js"></script>
-  <script src="js/operations.js"></script>
-  <script src="js/engine.js"></script>
-  <script src="js/media.js"></script>
-  <script src="js/session.js"></script>
-  <script src="js/ui.js"></script>
-  <script src="js/canvas.js"></script>
-  <script src="js/preview.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/graph.js?v=4"></script>
+  <script src="js/material-nodes.js?v=4"></script>
+  <script src="js/material.js?v=4"></script>
+  <script src="js/effects.js?v=4"></script>
+  <script src="js/recipes.js?v=4"></script>
+  <script src="js/presets.js?v=4"></script>
+  <script src="js/pixel-normal.js?v=4"></script>
+  <script src="js/perfect-pixel.js?v=4"></script>
+  <script src="js/operations.js?v=4"></script>
+  <script src="js/engine.js?v=4"></script>
+  <script src="js/media.js?v=4"></script>
+  <script src="js/packages.js?v=4"></script>
+  <script src="js/session.js?v=4"></script>
+  <script src="js/ui.js?v=4"></script>
+  <script src="js/editor.js?v=4"></script>
+  <script src="js/shortcuts.js?v=4"></script>
+  <script src="js/workspace.js?v=4"></script>
+  <script src="js/shelf.js?v=4"></script>
+  <script src="js/canvas.js?v=4"></script>
+  <script src="js/preview.js?v=4"></script>
+  <script src="js/app.js?v=4"></script>
 </body>
 </html>
